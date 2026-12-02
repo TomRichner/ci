@@ -133,3 +133,82 @@ def mamba3_forward(cell: Mamba3, u: Tensor) -> Tensor:
             dtype=x.dtype,
         )
     return cell.out_proj(rearrange(y, "b l h p -> b l (h p)").to(u.dtype))[:, :seq]
+
+
+def configure_training(model: nn.Module, enabled: bool = True) -> bool:
+    """Route grad-enabled calls of every fused cell through the fused kernels
+    with their backward (`mamba3_forward_train`). Returns whether it is on:
+    False when the model has no fused backend or the backward kernels do not
+    import, in which case gradients keep flowing through the reference loop."""
+    cells = [cell for cell in model.modules() if isinstance(cell, Mamba3)]
+    on = bool(enabled and cells and all(cell.fused for cell in cells))
+    if on:
+        try:
+            from .._vendor.mamba3.mamba3_mimo import mamba3_mimo  # noqa: F401
+        except (ImportError, OSError) as error:
+            warnings.warn(
+                f"Fused Mamba-3 training is unavailable; using the reference loop: {error}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            on = False
+    for cell in cells:
+        cell.fused_train = on
+    return on
+
+
+def mamba3_forward_train(cell: Mamba3, u: Tensor) -> Tensor:
+    """The fused forward with gradients: the same computation as
+    `mamba3_forward`, through upstream's autograd function. The RMS norms of
+    B and C are the module's own (differentiable) instead of the forward-only
+    Triton kernel."""
+    from .._vendor.mamba3.mamba3_mimo import mamba3_mimo
+
+    seq = u.shape[1]
+    chunk = cell.chunk_size
+    u = F.pad(u, (0, 0, 0, (-seq) % chunk))
+    bc = cell.d_state * cell.mimo_rank
+    z, x, B, C, dd_dt, dd_A, trap, angles = torch.split(
+        cell.in_proj(u),
+        [
+            cell.d_inner,
+            cell.d_inner,
+            bc,
+            bc,
+            cell.nheads,
+            cell.nheads,
+            cell.nheads,
+            cell.num_rope_angles,
+        ],
+        dim=-1,
+    )
+    x = rearrange(x, "b l (h p) -> b l h p", p=cell.headdim)
+    z = rearrange(z, "b l (h p) -> b l h p", p=cell.headdim)
+    B = cell.B_norm(rearrange(B, "b l (r g n) -> b l r g n", r=cell.mimo_rank, g=1))
+    C = cell.C_norm(rearrange(C, "b l (r g n) -> b l r g n", r=cell.mimo_rank, g=1))
+    A = (-F.softplus(dd_A.float())).clamp(max=-1e-4)
+    dt = F.softplus(dd_dt + cell.dt_bias)
+    adt = rearrange(A * dt, "b l h -> b h l")
+    dt = rearrange(dt, "b l h -> b h l")
+    angles = angles[:, :, None].expand(-1, -1, cell.nheads, -1).float()
+    with torch.cuda.device(u.device):
+        y = mamba3_mimo(
+            Q=C.to(x.dtype),
+            K=B.to(x.dtype),
+            V=x,
+            ADT=adt,
+            DT=dt,
+            Trap=rearrange(trap, "b l h -> b h l"),
+            Q_bias=cell.C_bias,
+            K_bias=cell.B_bias,
+            MIMO_V=cell.mimo_x,
+            MIMO_Z=cell.mimo_z,
+            MIMO_Out=cell.mimo_o,
+            Angles=angles,
+            D=cell.D,
+            Z=z,
+            chunk_size=chunk,
+            rotary_dim_divisor=4,
+            dtype=x.dtype,
+        )
+    return cell.out_proj(rearrange(y, "b l h p -> b l (h p)").to(u.dtype))[:, :seq]

@@ -181,10 +181,18 @@ class Mamba3(Mamba3Reference):
     """Checkpoint-compatible cell with fused CUDA inference when configured by the loader."""
 
     fused = False
+    # Set by `_cuda.configure_training`: route calls with gradients on through
+    # the fused kernels and their backward instead of the reference loop.
+    fused_train = False
 
     def forward(self, u: Tensor) -> Tensor:
-        if self.fused and u.is_cuda and not torch.is_grad_enabled():
-            from ._cuda import mamba3_forward
+        if self.fused and u.is_cuda:
+            if not torch.is_grad_enabled():
+                from ._cuda import mamba3_forward
 
-            return mamba3_forward(self, u)
+                return mamba3_forward(self, u)
+            if self.fused_train:
+                from ._cuda import mamba3_forward_train
+
+                return mamba3_forward_train(self, u)
         return super().forward(u)
