@@ -113,7 +113,10 @@ class _Mamba3Function(torch.autograd.Function):
     def backward(ctx, dout, *args) -> tuple:
         """Backward pass: compute gradients using Tilelang backward kernels."""
         
-        if len(ctx.saved_tensors) == 0:
+        # Read once (modified for ci-proto): torch.utils.checkpoint refuses a
+        # second unpacking of the same saved tensors.
+        saved_tensors = ctx.saved_tensors
+        if len(saved_tensors) == 0:
             raise RuntimeError(
                 "Backward called but forward ran without gradient tracking. "
                 "Ensure inputs require grad or run under torch.enable_grad()."
@@ -124,7 +127,7 @@ class _Mamba3Function(torch.autograd.Function):
             D, Z,
             MIMO_V, MIMO_Out, MIMO_Z,
             cu_seqlens
-            ) = ctx.saved_tensors
+            ) = saved_tensors
 
         if cu_seqlens is not None:
             raise NotImplementedError("ci-proto vendors the fixed-length kernels only")
