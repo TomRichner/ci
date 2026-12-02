@@ -138,10 +138,19 @@ def mamba3_forward(cell: Mamba3, u: Tensor) -> Tensor:
 def configure_training(model: nn.Module, enabled: bool = True) -> bool:
     """Route grad-enabled calls of every fused cell through the fused kernels
     with their backward (`mamba3_forward_train`). Returns whether it is on:
-    False when the model has no fused backend or the backward kernels do not
-    import, in which case gradients keep flowing through the reference loop."""
+    False when the model has no fused backend, the GPU has too little shared
+    memory for the backward kernels, or they do not import, in which case
+    gradients keep flowing through the reference loop.
+
+    Use it under bf16 autocast: with TileLang 0.1.8 the float32 backward
+    kernel does not compile at the H100's chunk size (a layout conflict)."""
     cells = [cell for cell in model.modules() if isinstance(cell, Mamba3)]
     on = bool(enabled and cells and all(cell.fused for cell in cells))
+    if on:
+        # The backward kernels ask for about 232 KB of dynamic shared memory
+        # (measured: refused on an L4 with 101 KB, fine on an H100 with 232 KB).
+        device = next(model.parameters()).device
+        on = torch.cuda.get_device_properties(device).shared_memory_per_block_optin >= 232032
     if on:
         try:
             from .._vendor.mamba3.mamba3_mimo import mamba3_mimo  # noqa: F401
